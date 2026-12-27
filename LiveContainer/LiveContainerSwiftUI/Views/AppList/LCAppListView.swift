@@ -448,6 +448,11 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     @State private var helpPresent = false
     
     @State private var customSortViewPresent = false
+
+    @State private var groupManagementPresent = false
+    @ObservedObject private var groupManager = LCAppGroupManager.shared
+    @ObservedObject private var certificateMonitor = LCCertificateMonitor.shared
+    @ObservedObject private var batchSigner = LCBatchSigner.shared
     
     @EnvironmentObject private var sharedModel : SharedModel
     @EnvironmentObject private var sharedAppSortManager : LCAppSortManager
@@ -474,7 +479,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     }
     
     var filteredApps: [LCAppModel] {
-        let apps = sortedApps
+        let apps = groupManager.apply(groupManager.filter, to: sortedApps)
         if searchContext.debouncedQuery.isEmpty {
             return apps
         } else {
@@ -486,7 +491,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     }
     
     var filteredHiddenApps: [LCAppModel] {
-        let apps = sortedHiddenApps
+        let apps = groupManager.apply(groupManager.filter, to: sortedHiddenApps)
         if searchContext.debouncedQuery.isEmpty || !sharedModel.isHiddenAppUnlocked {
             return apps
         } else {
@@ -497,6 +502,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         }
     }
     
+    /// Apps offered to the grouping UI: hidden apps only once unlocked, so a group's
+    /// member list can't leak the existence of a hidden app.
+    var groupableApps: [LCAppModel] {
+        sharedModel.isHiddenAppUnlocked ? sortedApps + sortedHiddenApps : sortedApps
+    }
+
     init() {
         _installOptions = State(initialValue: [])
     }
@@ -526,7 +537,15 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                                 EmptyView()
                         })
                         .hidden()
-                        
+
+                        LCCertificateBanner(monitor: certificateMonitor,
+                                            batchSigner: batchSigner,
+                                            appsToResign: sharedModel.apps + sharedModel.hiddenApps)
+
+                        LCAppGroupBar(groupManager: groupManager,
+                                      apps: groupableApps,
+                                      onManageTapped: { groupManagementPresent = true })
+
                         LazyVStack {
                             ForEach(filteredApps, id: \.self) { app in
                                 LCAppBanner(appModel: app, delegate: self)
@@ -573,12 +592,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                                             LCAppBanner(appModel: app, delegate: self)
                                         } else {
                                             LCAppSkeletonBanner()
+                                                .onTapGesture {
+                                                    Task { await authenticateUser() }
+                                                }
                                         }
                                     }
                                     .animation(.easeInOut, value: sharedModel.isHiddenAppUnlocked)
-                                    .onTapGesture {
-                                        Task { await authenticateUser() }
-                                    }
                                 }
                                 .padding()
                                 .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredHiddenApps)
@@ -729,6 +748,14 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                                 Label("lc.appList.sort.customManage".loc, systemImage: "slider.horizontal.3")
                             }
                         }
+
+                        Divider()
+
+                        Button {
+                            groupManagementPresent = true
+                        } label: {
+                            Label("lc.appGroup.manage".loc, systemImage: "folder.badge.gearshape")
+                        }
                     } label: {
                         Label("Sort by", systemImage: "line.3.horizontal.decrease.circle")
                     }
@@ -844,6 +871,9 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         }
         .sheet(isPresented: $customSortViewPresent) {
             LCCustomSortView()
+        }
+        .sheet(isPresented: $groupManagementPresent) {
+            LCAppGroupManagementView(groupManager: groupManager, apps: groupableApps)
         }
         .onAppear() {
             if LCBuiltInModulesManager.isQuickSwitcherBundled {
@@ -968,6 +998,19 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             app.delegate = self
         }
         LCSwitcherCatalogManager.syncCatalogAsync(apps: sharedModel.apps, hiddenApps: sharedModel.hiddenApps)
+
+        // Apps removed by another LiveContainer instance leave stale membership behind.
+        groupManager.pruneMissingApps(knownApps: sharedModel.apps + sharedModel.hiddenApps)
+
+        Task { await certificateMonitor.refreshIfStale() }
+
+        // Detached so a due backup never delays first paint of the app list.
+        let appsToBackUp = sharedModel.apps
+        let tweaksToBackUp = sharedModel.tweakFolderNames
+        Task {
+            await LCBackupManager.shared.runAutoBackupIfDue(apps: appsToBackUp,
+                                                            tweakFolderNames: tweaksToBackUp)
+        }
         didAppear = true
     }
     
@@ -1426,6 +1469,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     
     func removeApp(app: LCAppModel) {
         DispatchQueue.main.async {
+            groupManager.removeFromAllGroups(app)
             sharedModel.apps.removeAll { now in
                 return app == now
             }

@@ -34,7 +34,7 @@ uint32_t dyld_get_sdk_version(const struct mach_header* mh);
 + (NSProgress *)signAppBundleWithURL:(NSURL *)path completionHandler:(void (^)(BOOL success, NSError *error))completionHandler;
 + (NSProgress *)signFilesWithURLs:(NSArray<NSURL*>*)urls completionHandler:(void (^)(BOOL success, NSError *error))completionHandler;
 + (NSString*)getCertTeamIdWithKeyData:(NSData*)keyData password:(NSString*)password;
-+ (void)validateCertificateWithCompletionHandler:(void(^)(int status, NSDate *expirationDate, NSString *organizationalUnitName, NSString *error))completionHandler;
++ (void)validateCertificateWithCompletionHandler:(void(^)(int status, NSDate *expirationDate, NSString *organizationalUnitName, NSError *error))completionHandler;
 
 + (BOOL)isTXMScriptRequired;
 + (NSString *)base64EncodedUniversalJITScript;
@@ -64,3 +64,9 @@ typedef NS_ENUM(NSInteger, GeneratedIconStyle){
 BOOL saveCGImage(CGImageRef image, NSURL *url);
 CGImageRef loadCGImageFromURL(NSURL *url);
 NSNumber *LCGetDefaultClassicMode(NSURL *appURL);
+
+/// Zips the *contents* of `directoryURL` to `destinationURL`, contents at the archive root.
+///
+/// Wraps the private PKZipArchiver that `archiveIPAWithBundleName:` already relies on, so
+/// Swift callers don't have to reach for NSClassFromString themselves.
+BOOL LCZipDirectory(NSURL *directoryURL, NSURL *destinationURL, NSError **error);

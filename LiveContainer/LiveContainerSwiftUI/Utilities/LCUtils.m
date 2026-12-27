@@ -106,7 +106,7 @@
     return [LCCertWrapper certificateWithPKCS12Data:keyData password:password error:nil].organizationalUnit;
 }
 
-+ (void)validateCertificateWithCompletionHandler:(void (^)(int status, NSDate *expirationDate, NSString *organizationalUnitName, NSString *error))completionHandler {
++ (void)validateCertificateWithCompletionHandler:(void (^)(int status, NSDate *expirationDate, NSString *organizationalUnitName, NSError *error))completionHandler {
     NSData *data = self.certificateData;
     NSString *password = LCSharedUtils.certificatePassword;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -117,7 +117,7 @@
         NSDate *expirationDate = certificate.notValidAfter;
         NSString *teamId = certificate.organizationalUnit;
         dispatch_async(dispatch_get_main_queue(), ^{
-            completionHandler(status, expirationDate, teamId, status == 2 ? error.localizedDescription : nil);
+            completionHandler(status, expirationDate, teamId, status == 2 ? error : nil);
         });
     });
 }
@@ -327,7 +327,7 @@
     
     
     // We have to change executable's UUID so iOS won't consider 2 executables the same
-    NSString* errorChangeUUID = LCParseMachO([execFromPath.path UTF8String], false, ^(const char *path, struct mach_header_64 *header, int fd, void* filePtr) {
+    NSString* errorChangeUUID = LCParseMachO([execFromPath.path UTF8String], false, ^(const char *path, struct mach_header_64 *header, int fd, void* filePtr, uint64_t size) {
         LCChangeMachOUUID(header);
     });
     if (errorChangeUUID) {
@@ -411,3 +411,37 @@
 
 
 @end
+
+BOOL LCZipDirectory(NSURL *directoryURL, NSURL *destinationURL, NSError **error) {
+    NSFileManager *manager = NSFileManager.defaultManager;
+
+    BOOL isDirectory = NO;
+    if (![manager fileExistsAtPath:directoryURL.path isDirectory:&isDirectory] || !isDirectory) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"LCZipDirectory" code:-1 userInfo:@{
+                NSLocalizedDescriptionKey: @"Source is not a directory."
+            }];
+        }
+        return NO;
+    }
+
+    dlopen("/System/Library/PrivateFrameworks/PassKitCore.framework/PassKitCore", RTLD_GLOBAL);
+    // PKZipArchiver archives the *contents* of the URL it is handed — that is why
+    // archiveIPAWithBundleName: passes Payload's parent to get "Payload/" as the root.
+    // Here the caller's staging directory contents land at the archive root.
+    NSData *zipData = [[NSClassFromString(@"PKZipArchiver") new] zippedDataForURL:directoryURL];
+    if (!zipData) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"LCZipDirectory" code:-2 userInfo:@{
+                NSLocalizedDescriptionKey: @"PKZipArchiver returned no data."
+            }];
+        }
+        return NO;
+    }
+
+    if ([manager fileExistsAtPath:destinationURL.path]) {
+        [manager removeItemAtURL:destinationURL error:nil];
+    }
+
+    return [zipData writeToURL:destinationURL options:NSDataWritingAtomic error:error];
+}
