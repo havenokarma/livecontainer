@@ -137,7 +137,12 @@ class LCCertificateMonitor: ObservableObject {
                     // resuming a continuation twice is a hard crash, so guard it.
                     guard !resumed else { return }
                     resumed = true
-                    continuation.resume(returning: (Int(status), date, ou, error))
+                    continuation.resume(returning: (
+                        status: Int(status),
+                        date: date,
+                        ou: ou,
+                        error: error?.localizedDescription
+                    ))
                 }
             }
 
