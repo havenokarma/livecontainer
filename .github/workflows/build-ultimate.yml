@@ -4,19 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publish GitHub Release with Ultimate & Ultimate-ThemeMod IPAs"
+        description: 'Publish GitHub Release'
         type: boolean
         default: false
       release_tag:
-        description: "Release tag name (when publish_release is true)"
+        description: 'Release tag (e.g. v3.8.15-imperium.1)'
         type: string
-        default: "v3.8.15.6-ultimate"
+        default: ''
   push:
     branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
-      - 'loopback-overrides/**'
 
 permissions:
   contents: write
@@ -26,30 +22,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-ultimate:
-    name: Build SideStore + StikPairFFI + LiveContainer 3.8.15 (Ultimate + ThemeMod)
-    runs-on: xcode-27
+  # ---------------------------------------------------------------- SideStore
+  # Cached as a finished IPA (key = patch hash), so warm runs take ~seconds.
+  # Runs in parallel with everything else so a slow Cold SideStore build never
+  # blocks the LiveContainer archive and vice versa.
+  sidestore:
+    name: SideStore 0.7.0 patched IPA
+    runs-on: ${{ vars.MACOS_RUNNER || 'xcode-27' }}
+    timeout-minutes: 45
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Xcode 27.2
+      - name: Setup Xcode
         uses: maxim-lobanov/setup-xcode@v1.6.0
         with:
-          xcode-version: '27.2'
-
-      - name: Install build tools (ldid & dylibify)
-        run: |
-          brew install ldid
-          curl -fsSL -o dylibify https://github.com/LiveContainer/dylibify/releases/download/1.0/dylibify
-          chmod +x dylibify
+          xcode-version: ${{ vars.XCODE_VERSION || '27.2' }}
 
       - name: Check cached patched SideStore IPA
         id: ss-ipa-cache
         uses: actions/cache@v4
         with:
           path: dist/SideStore-6c257acf-patched.ipa
-          key: sidestore-patched-6c257acf-xcode272-${{ hashFiles('SideStorePatches/**') }}
+          key: sidestore-patched-6c257acf-xcode${{ vars.XCODE_VERSION || '272' }}-${{ hashFiles('SideStorePatches/**') }}
 
       - name: Restore SideStore SPM / DerivedData cache
         if: steps.ss-ipa-cache.outputs.cache-hit != 'true'
@@ -88,7 +82,11 @@ jobs:
         run: |
           set -o pipefail
           rm -rf AltStore/Resources/Icons.xcassets/Modern/*
-          NSUnbufferedIO=YES make -B build 2>&1 | tee ../sidestore-build.log | tail -n 120
+          NSUnbufferedIO=YES make -B build > ../sidestore-build.log 2>&1 || {
+            echo "::error::SideStore build failed, error digest:"
+            grep -nE "error:" ../sidestore-build.log | head -40
+            exit 1
+          }
           make fakesign
           chmod +x ../SideStorePatches/compile_localized_storyboards.sh
           bash ../SideStorePatches/compile_localized_storyboards.sh \
@@ -98,12 +96,32 @@ jobs:
           mkdir -p ../dist
           cp SideStore.ipa ../dist/SideStore-6c257acf-patched.ipa
 
+      - name: Upload SideStore IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidestore-ipa
+          path: dist/SideStore-6c257acf-patched.ipa
+          retention-days: 7
+
+  # ------------------------------------------------------------- StikPairFFI
+  stikpairffi:
+    name: StikPairFFI.xcframework
+    runs-on: ${{ vars.MACOS_RUNNER || 'xcode-27' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1.6.0
+        with:
+          xcode-version: ${{ vars.XCODE_VERSION || '27.2' }}
+
       - name: Check cached StikPairFFI.xcframework
         id: sp-cache
         uses: actions/cache@v4
         with:
           path: dist/StikPairFFI.xcframework
-          key: stikpair-ffi-xcode272-ios15-${{ hashFiles('StikPairFFI/**') }}
+          key: stikpair-ffi-xcode${{ vars.XCODE_VERSION || '272' }}-ios15-${{ hashFiles('StikPairFFI/**') }}
 
       - name: Install Rust iOS arm64 target
         if: steps.sp-cache.outputs.cache-hit != 'true'
@@ -123,6 +141,38 @@ jobs:
           chmod +x StikPairFFI/build_xcframework.sh
           bash StikPairFFI/build_xcframework.sh "$PWD/dist/StikPairFFI.xcframework"
 
+      - name: Upload xcframework
+        uses: actions/upload-artifact@v4
+        with:
+          name: stikpairffi
+          path: dist/StikPairFFI.xcframework
+          retention-days: 7
+
+  # ------------------------------------------------------------ LC archive
+  # The only long pole. Starts immediately (does not wait for SideStore), and
+  # keeps a warm DerivedData cache so a source-only change recompiles instead
+  # of rebuilding ~120 Swift files from scratch.
+  archive:
+    name: Archive LiveContainer (Ultimate xcconfig)
+    needs: [stikpairffi]
+    runs-on: ${{ vars.MACOS_RUNNER || 'xcode-27' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1.6.0
+        with:
+          xcode-version: ${{ vars.XCODE_VERSION || '27.2' }}
+
+      - name: Install build tools
+        run: brew install ldid
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: stikpairffi
+          path: dist/StikPairFFI.xcframework
+
       - name: Restore LiveContainer Dependencies cache (StikJIT 2.0.1)
         uses: actions/cache@v4
         with:
@@ -132,6 +182,90 @@ jobs:
       - name: Prepare LiveContainer Dependencies
         working-directory: LiveContainer
         run: bash .github/prepare_dependencies.sh
+
+      - name: Copy StikPairFFI.xcframework into LiveContainer/Dependencies
+        run: |
+          rm -rf LiveContainer/Dependencies/StikPairFFI.xcframework
+          cp -R dist/StikPairFFI.xcframework LiveContainer/Dependencies/StikPairFFI.xcframework
+
+      - name: Restore DerivedData cache
+        uses: actions/cache@v4
+        with:
+          path: build/dd-ultimate
+          key: lc-dd-${{ vars.XCODE_VERSION || '272' }}-${{ hashFiles('LiveContainer/LiveContainerSwiftUI/**', 'LiveContainer/LiveContainer/**', 'LiveContainer/xcconfigs/**', 'scripts/xcconfig/**') }}
+          restore-keys: |
+            lc-dd-${{ vars.XCODE_VERSION || '272' }}-
+
+      - name: Archive Ultimate Edition (Built-in StikJIT 2.0.1 + StikDebug 3.3.0)
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          xcodebuild archive \
+            -project LiveContainer/LiveContainer.xcodeproj \
+            -scheme LiveContainer \
+            -destination 'generic/platform=iOS' \
+            -sdk iphoneos \
+            -arch arm64 \
+            -configuration Release \
+            -derivedDataPath "$PWD/build/dd-ultimate" \
+            -archivePath "$PWD/build/archive-ultimate" \
+            -xcconfig "$PWD/scripts/xcconfig/ultimate.xcconfig" \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            ENABLE_TESTABILITY=NO \
+            ONLY_ACTIVE_ARCH=YES \
+            > build/logs/ultimate.log 2>&1 || {
+              STATUS=$?
+              echo "::error::archive failed (exit $STATUS)"
+              grep -nE "error:" build/logs/ultimate.log | head -60
+              echo '--- last 60 lines ---'
+              tail -n 60 build/logs/ultimate.log
+              exit $STATUS
+            }
+          # Keep the CI log useful without dumping 10k lines.
+          grep -cE "warning:" build/logs/ultimate.log | sed 's/^/warnings: /' || true
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: lc-xcarchive
+          path: build/archive-ultimate.xcarchive
+          retention-days: 7
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lc-archive-log
+          path: build/logs/
+          if-no-files-found: ignore
+
+  # --------------------------------------------------------------- packaging
+  package:
+    name: Package Ultimate & Ultimate-ThemeMod
+    needs: [sidestore, archive]
+    runs-on: ${{ vars.MACOS_RUNNER || 'xcode-27' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools (dylibify)
+        run: |
+          curl -fsSL -o dylibify https://github.com/LiveContainer/dylibify/releases/download/1.0/dylibify
+          chmod +x dylibify
+
+      - name: Download SideStore IPA
+        uses: actions/download-artifact@v4
+        with:
+          name: sidestore-ipa
+          path: dist
+
+      - name: Download LiveContainer archive
+        uses: actions/download-artifact@v4
+        with:
+          name: lc-xcarchive
+          path: build
 
       - name: Download / Cache StikDebug 3.3.0 IPA (for Built-in StikDebug)
         uses: actions/cache@v4
@@ -171,13 +305,6 @@ jobs:
           done
           ls -lh dist/bundled-ddi/Xcode_iOS_DDI_Cryptex dist/bundled-ddi/Xcode_iOS_DDI_Personalized
 
-      - name: Copy StikPairFFI.xcframework into LiveContainer/Dependencies
-        run: |
-          rm -rf LiveContainer/Dependencies/StikPairFFI.xcframework
-          cp -R dist/StikPairFFI.xcframework LiveContainer/Dependencies/StikPairFFI.xcframework
-          ls -la LiveContainer/Dependencies
-          ls -la LiveContainer/Dependencies/StikPairFFI.xcframework
-
       - name: Cache Built-in LCAnimeTheme v1.4.4, LCModHub v1.6.3 & LCQuickSwitcher v1.1.0
         id: modules-cache
         uses: actions/cache@v4
@@ -207,21 +334,6 @@ jobs:
             echo "$NON_SYS" >&2
             exit 1
           fi
-
-      - name: Archive Ultimate Edition (Built-in StikJIT 2.0.1 + StikDebug 3.3.0)
-        run: |
-          set -o pipefail
-          mkdir -p build/logs
-          xcodebuild archive \
-            -project LiveContainer/LiveContainer.xcodeproj \
-            -scheme LiveContainer \
-            -sdk iphoneos \
-            -arch arm64 \
-            -configuration Release \
-            -derivedDataPath "$PWD/build/dd-ultimate" \
-            -archivePath "$PWD/build/archive-ultimate" \
-            -xcconfig "$PWD/scripts/xcconfig/ultimate.xcconfig" \
-            2>&1 | tee build/logs/ultimate.log | tail -n 100
 
       - name: Package Ultimate & Ultimate-ThemeMod Editions
         run: |
@@ -258,16 +370,6 @@ jobs:
             dist/releases/LiveContainer-SideStore-3.8.15-Ultimate-ThemeMod.ipa
           (cd dist/releases && shasum -a 256 *.ipa > SHA256SUMS.txt)
           cat dist/releases/SHA256SUMS.txt
-
-      - name: Upload Build Logs on Failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: livecontainer-build-logs
-          path: |
-            build/logs/
-            sidestore-build.log
-          if-no-files-found: ignore
 
       - name: Upload Ultimate & Ultimate-ThemeMod IPAs
         uses: actions/upload-artifact@v4
